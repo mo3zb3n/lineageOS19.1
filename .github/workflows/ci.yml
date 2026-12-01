@@ -1,24 +1,83 @@
-name: Build LineageOS
+name: Build LineageOS 19.1 (j6lte)
 
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
 
     steps:
-      - name: Maximize build space
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 1024
-          swap-size-mb: 16384 # Adds 16 GB swap to prevent out-of-memory errors
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-          build-mount-path: '/home/runner/work/lineage'
+      - name: Maximize Disk Space & Configure Swap/ZRAM
+        run: |
+          # 1. Free up root disk space
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
 
-      - name: Verify available space
-        run: df -h
+          # 2. Enable ZRAM for fast compressed RAM
+          sudo apt-get update
+          sudo apt-get install -y zram-config
+
+          # 3. Create 28GB Swapfile on ephemeral /mnt SSD
+          sudo swapoff -a || true
+          sudo fallocate -l 28G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+
+          # 4. Tune kernel memory pressure
+          sudo sysctl -w vm.swappiness=80
+          sudo sysctl -w vm.vfs_cache_pressure=50
+
+          # 5. Prepare build directory on /mnt
+          sudo mkdir -p /mnt/lineage
+          sudo chown -R $USER:$USER /mnt/lineage
+          df -h
+          free -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev \
+            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev python-is-python3
+          mkdir -p ~/bin
+          curl -sL https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+
+      - name: Initialize & Shallow Sync LineageOS 19.1
+        working-directory: /mnt/lineage
+        run: |
+          git config --global user.name "GitHub Builder"
+          git config --global user.email "builder@github.com"
+          repo init -u https://github.com/LineageOS/android.git -b lineage-19.1 --depth=1 --git-lfs
+          mkdir -p .repo/local_manifests
+          curl -fsSL https://raw.githubusercontent.com/Exynos7870-Revived-Beta/android_manifest_samsung_universal7870-common/lineage-19.1/j6lte.xml -o .repo/local_manifests/j6lte.xml
+          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+
+          # Reclaim ~45GB by stripping git objects after checkout
+          rm -rf .repo/projects .repo/project-objects
+          df -h
+
+      - name: Build ROM with Memory Caps
+        working-directory: /mnt/lineage
+        env:
+          USE_CCACHE: 0
+          _JAVA_OPTIONS: "-Xmx6g -XX:+UseParallelGC"
+          NINJA_ARGS: "-j3"
+        run: |
+          source build/envsetup.sh
+          lunch lineage_j6lte-userdebug
+          m bacon -j3
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lineage-19.1-j6lte
+          path: /mnt/lineage/out/target/product/j6lte/lineage-19.1-*-j6lte.zip
+          if-no-files-found: error
+          retention-days: 5
